@@ -92,6 +92,7 @@ export class CartesiaTTS {
       });
 
       ws.on("close", () => {
+        this._bufferIterator.cancel();
         this._connectionPromise = null;
       });
     });
@@ -148,9 +149,12 @@ export class CartesiaTTS {
   }
 
   async close(): Promise<void> {
-    if (this._connectionPromise) {
-      const ws = await this._connectionPromise;
-      ws.close();
+    if (!this._connectionPromise) {
+      this._bufferIterator.cancel();
+      return;
     }
+
+    const ws = await this._connectionPromise;
+    ws.close();
   }
 }

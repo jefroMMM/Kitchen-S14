@@ -17,6 +17,8 @@ import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
 import OpenAI from "openai";
+import { traceable } from "langsmith/traceable";
+import { wrapOpenAI } from "langsmith/wrappers/openai";
 import { CARTESIA_TTS_SYSTEM_PROMPT, CartesiaTTS } from "./cartesia";
 import { AssemblyAISTT } from "./assemblyai/index";
 import type {
@@ -34,6 +36,22 @@ const __dirname = path.dirname(__filename);
 const STATIC_DIR = path.join(__dirname, "../../web/dist");
 loadEnv({ path: path.join(__dirname, "../../../.env") });
 const PORT = parseInt(process.env.PORT ?? "8000");
+const LANGSMITH_PROJECT = process.env.LANGSMITH_PROJECT ?? "Kitchen";
+const LANGSMITH_ENDPOINT =
+  process.env.LANGSMITH_ENDPOINT ?? "https://api.smith.langchain.com";
+
+process.env.LANGSMITH_PROJECT = LANGSMITH_PROJECT;
+process.env.LANGCHAIN_PROJECT ??= LANGSMITH_PROJECT;
+process.env.LANGSMITH_ENDPOINT = LANGSMITH_ENDPOINT;
+
+if (process.env.LANGSMITH_API_KEY) {
+  process.env.LANGSMITH_TRACING ??= "true";
+} else {
+  process.env.LANGSMITH_TRACING = "false";
+  console.warn(
+    "LANGSMITH_API_KEY is missing. Kitchen traces will not be sent to LangSmith."
+  );
+}
 
 if (!existsSync(STATIC_DIR)) {
   console.error(
@@ -47,6 +65,36 @@ const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 
 app.use("/*", cors());
+
+const DEFAULT_CARTESIA_VOICE_ID = "162e0f37-8504-474c-bb33-c606c01890dc";
+const TRACE_TAGS = ["kitchen-display", "voice-agent", "dev-ts"];
+
+type EmitVoiceEvent = (event: VoiceAgentEvent) => void;
+
+interface AssemblyAITraceInput {
+  audioStream: AsyncIterable<Uint8Array>;
+  emitEvent: EmitVoiceEvent;
+  sessionId: string;
+}
+
+interface AgentTurnTraceInput {
+  transcript: string;
+  emitEvent: EmitVoiceEvent;
+  threadId: string;
+  sessionId: string;
+}
+
+interface CartesiaTTSTraceInput {
+  eventStream: AsyncIterable<VoiceAgentEvent>;
+  emitEvent: EmitVoiceEvent;
+  sessionId: string;
+}
+
+interface KitchenVoiceSessionTraceInput {
+  inputStream: AsyncIterable<Uint8Array>;
+  sendEvent: EmitVoiceEvent;
+  sessionId: string;
+}
 
 const kitchenOrders: KitchenOrder[] = [];
 const kitchenIngredients: KitchenIngredient[] = [
@@ -251,7 +299,7 @@ ${CARTESIA_TTS_SYSTEM_PROMPT}
 
 const agentModel =
   process.env.AGENT_MODEL ?? "openai:gpt-5.2";
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const openai = wrapOpenAI(new OpenAI({ apiKey: process.env.OPENAI_API_KEY })) as OpenAI;
 
 const agent = createAgent({
   model: agentModel,
@@ -260,7 +308,8 @@ const agent = createAgent({
   systemPrompt: systemPrompt,
 });
 
-async function synthesizeWithOpenAI(text: string): Promise<VoiceAgentEvent.TTSChunk | null> {
+const synthesizeWithOpenAI = traceable(
+  async (text: string): Promise<VoiceAgentEvent.TTSChunk | null> => {
   if (!text.trim()) return null;
 
   const response = await openai.audio.speech.create({
@@ -272,7 +321,399 @@ async function synthesizeWithOpenAI(text: string): Promise<VoiceAgentEvent.TTSCh
 
   const audio = Buffer.from(await response.arrayBuffer()).toString("base64");
   return { type: "tts_chunk", audio, ts: Date.now() };
-}
+  },
+  {
+    name: "openai_tts",
+    run_type: "llm",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "tts", "openai"],
+    metadata: {
+      provider: "openai",
+      model: process.env.OPENAI_TTS_MODEL ?? "gpt-4o-mini-tts",
+      voice: process.env.OPENAI_TTS_VOICE ?? "alloy",
+    },
+    processInputs: (inputs) => ({
+      text:
+        typeof inputs.input === "string"
+          ? inputs.input
+          : "",
+      provider: "openai",
+    }),
+    processOutputs: (outputs) => {
+      const ttsChunk =
+        outputs && "audio" in outputs
+          ? (outputs as VoiceAgentEvent.TTSChunk)
+          : null;
+      return {
+        provider: "openai",
+        generatedAudio: Boolean(ttsChunk),
+        audioBase64Length: ttsChunk?.audio.length ?? 0,
+        audioOmitted: true,
+      };
+    },
+  }
+);
+
+const runAssemblyAISession = traceable(
+  async ({ audioStream, emitEvent, sessionId }: AssemblyAITraceInput) => {
+    const stt = new AssemblyAISTT({ sampleRate: 16000 });
+    let audioChunkCount = 0;
+    let partialTranscriptCount = 0;
+    let finalTranscriptCount = 0;
+    let lastFinalTranscript = "";
+    const startedAt = Date.now();
+
+    const producer = iife(async () => {
+      try {
+        for await (const audioChunk of audioStream) {
+          audioChunkCount += 1;
+          await stt.sendAudio(audioChunk);
+        }
+      } finally {
+        await stt.close();
+      }
+    });
+
+    const consumer = iife(async () => {
+      for await (const event of stt.receiveEvents()) {
+        if (event.type === "stt_chunk") {
+          partialTranscriptCount += 1;
+        }
+        if (event.type === "stt_output") {
+          finalTranscriptCount += 1;
+          lastFinalTranscript = event.transcript;
+          await runAssemblyAITranscriptSpan({ event, sessionId });
+        }
+        emitEvent(event);
+      }
+    });
+
+    try {
+      await Promise.all([producer, consumer]);
+      return {
+        provider: "assemblyai",
+        sessionId,
+        audioChunkCount,
+        partialTranscriptCount,
+        finalTranscriptCount,
+        finalTranscript: lastFinalTranscript,
+        sampleRate: stt.sampleRate,
+        speechModel: stt.speechModel,
+        streamingLanguage: stt.streamingLanguage || "default",
+        languageDetection: stt.languageDetection,
+        durationMs: Date.now() - startedAt,
+      };
+    } catch (error) {
+      throw new Error(
+        error instanceof Error ? error.message : "AssemblyAI STT failed"
+      );
+    }
+  },
+  {
+    name: "assemblyai_stt",
+    run_type: "chain",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "stt", "assemblyai"],
+    metadata: {
+      provider: "assemblyai",
+      route: "/ws",
+    },
+    processInputs: (inputs) => ({
+      provider: "assemblyai",
+      sessionId: inputs.sessionId,
+      sampleRate: 16000,
+      speechModel:
+        process.env.ASSEMBLYAI_SPEECH_MODEL ??
+        "universal-streaming-english",
+      streamingLanguage: process.env.ASSEMBLYAI_STREAMING_LANGUAGE ?? "default",
+      audioOmitted: true,
+    }),
+  }
+);
+
+const runAssemblyAITranscriptSpan = traceable(
+  async ({
+    event,
+    sessionId,
+  }: {
+    event: VoiceAgentEvent.STTOutput;
+    sessionId: string;
+  }) => ({
+    provider: "assemblyai",
+    sessionId,
+    transcript: event.transcript,
+    timestamp: event.ts,
+  }),
+  {
+    name: "assemblyai_transcript",
+    run_type: "chain",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "stt", "assemblyai"],
+    metadata: {
+      provider: "assemblyai",
+      route: "/ws",
+    },
+    processInputs: (inputs) => ({
+      provider: "assemblyai",
+      sessionId: inputs.sessionId,
+      transcript: inputs.event.transcript,
+      speechModel:
+        process.env.ASSEMBLYAI_SPEECH_MODEL ??
+        "universal-streaming-english",
+      streamingLanguage: process.env.ASSEMBLYAI_STREAMING_LANGUAGE ?? "default",
+      audioOmitted: true,
+    }),
+  }
+);
+
+const runKitchenAgentTurn = traceable(
+  async ({ transcript, emitEvent, threadId, sessionId }: AgentTurnTraceInput) => {
+    const responseChunks: string[] = [];
+    const toolNames: string[] = [];
+    const startedAt = Date.now();
+
+    const stream = await agent.stream(
+      {
+        messages: [
+          new SystemMessage(buildInventorySystemMessage()),
+          new HumanMessage(transcript),
+        ],
+      },
+      {
+        configurable: { thread_id: threadId },
+        streamMode: "messages",
+      }
+    );
+
+    for await (const [message] of stream) {
+      if (AIMessage.isInstance(message)) {
+        if (message.text) {
+          responseChunks.push(message.text);
+          emitEvent({ type: "agent_chunk", text: message.text, ts: Date.now() });
+        }
+
+        for (const toolCall of message.tool_calls ?? []) {
+          toolNames.push(toolCall.name);
+          emitEvent({
+            type: "tool_call",
+            id: toolCall.id ?? uuidv4(),
+            name: toolCall.name,
+            args: toolCall.args,
+            ts: Date.now(),
+          });
+        }
+      }
+      if (ToolMessage.isInstance(message)) {
+        emitEvent({
+          type: "tool_result",
+          toolCallId: message.tool_call_id ?? "",
+          name: message.name ?? "unknown",
+          result:
+            typeof message.content === "string"
+              ? message.content
+              : JSON.stringify(message.content),
+          ts: Date.now(),
+        });
+      }
+    }
+
+    emitEvent({ type: "agent_end", ts: Date.now() });
+
+    return {
+      response: responseChunks.join(""),
+      toolNames,
+      toolCallCount: toolNames.length,
+      durationMs: Date.now() - startedAt,
+      threadId,
+      sessionId,
+    };
+  },
+  {
+    name: "kitchen_agent_turn",
+    run_type: "chain",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "agent"],
+    metadata: {
+      route: "/ws",
+      agentModel,
+    },
+    processInputs: (inputs) => ({
+      transcript: inputs.transcript,
+      threadId: inputs.threadId,
+      sessionId: inputs.sessionId,
+      inventorySnapshot: formatAvailableIngredients(),
+    }),
+  }
+);
+
+const runToolDisplaySpan = traceable(
+  async (event: VoiceAgentEvent.ToolCall) => ({
+    toolCallId: event.id,
+    name: event.name,
+    args: event.args,
+  }),
+  {
+    name: "kitchen_tool_call",
+    run_type: "tool",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "tool"],
+    metadata: {
+      route: "/ws",
+    },
+    processInputs: (inputs) => ({
+      toolCallId: inputs.id,
+      name: inputs.name,
+      args: inputs.args,
+    }),
+  }
+);
+
+const runToolResultDisplaySpan = traceable(
+  async (event: VoiceAgentEvent.ToolResult) => ({
+    toolCallId: event.toolCallId,
+    name: event.name,
+    result: event.result,
+  }),
+  {
+    name: "kitchen_tool_result",
+    run_type: "tool",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "tool"],
+    metadata: {
+      route: "/ws",
+    },
+    processInputs: (inputs) => ({
+      toolCallId: inputs.toolCallId,
+      name: inputs.name,
+      result: inputs.result,
+    }),
+  }
+);
+
+const runCartesiaTTSSession = traceable(
+  async ({ eventStream, emitEvent, sessionId }: CartesiaTTSTraceInput) => {
+    const tts = new CartesiaTTS({ voiceId: DEFAULT_CARTESIA_VOICE_ID });
+    const startedAt = Date.now();
+    let audioChunkCount = 0;
+    let textSendCount = 0;
+    let lastText = "";
+
+    const producer = iife(async () => {
+      try {
+        let buffer: string[] = [];
+        for await (const event of eventStream) {
+          emitEvent(event);
+          if (event.type === "tool_call") {
+            await runToolDisplaySpan(event);
+          }
+          if (event.type === "tool_result") {
+            await runToolResultDisplaySpan(event);
+          }
+          if (event.type === "agent_chunk") {
+            buffer.push(event.text);
+          }
+          if (event.type === "agent_end") {
+            const text = buffer.join("");
+            if (text.trim()) {
+              textSendCount += 1;
+              lastText = text;
+              await runCartesiaTTSRequest({ text, tts, sessionId });
+            }
+            buffer = [];
+          }
+        }
+      } finally {
+        await tts.close();
+      }
+    });
+
+    const consumer = iife(async () => {
+      for await (const event of tts.receiveEvents()) {
+        audioChunkCount += 1;
+        emitEvent(event);
+      }
+    });
+
+    await Promise.all([producer, consumer]);
+
+    return {
+      provider: "cartesia",
+      sessionId,
+      voiceId: tts.voiceId,
+      modelId: tts.modelId,
+      language: tts.language,
+      sampleRate: tts.sampleRate,
+      encoding: tts.encoding,
+      textSendCount,
+      lastText,
+      audioChunkCount,
+      audioOmitted: true,
+      durationMs: Date.now() - startedAt,
+    };
+  },
+  {
+    name: "cartesia_tts",
+    run_type: "chain",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "tts", "cartesia"],
+    metadata: {
+      provider: "cartesia",
+      route: "/ws",
+    },
+    processInputs: (inputs) => ({
+      provider: "cartesia",
+      sessionId: inputs.sessionId,
+      voiceId: process.env.CARTESIA_VOICE_ID ?? DEFAULT_CARTESIA_VOICE_ID,
+      audioOmitted: true,
+    }),
+  }
+);
+
+const runCartesiaTTSRequest = traceable(
+  async ({
+    text,
+    tts,
+    sessionId,
+  }: {
+    text: string;
+    tts: CartesiaTTS;
+    sessionId: string;
+  }) => {
+    const startedAt = Date.now();
+    await tts.sendText(text);
+    return {
+      provider: "cartesia",
+      sessionId,
+      text,
+      voiceId: tts.voiceId,
+      modelId: tts.modelId,
+      language: tts.language,
+      sampleRate: tts.sampleRate,
+      encoding: tts.encoding,
+      durationMs: Date.now() - startedAt,
+      audioOmitted: true,
+    };
+  },
+  {
+    name: "cartesia_tts_request",
+    run_type: "chain",
+    project_name: LANGSMITH_PROJECT,
+    tags: [...TRACE_TAGS, "tts", "cartesia"],
+    metadata: {
+      provider: "cartesia",
+      route: "/ws",
+    },
+    processInputs: (inputs) => ({
+      provider: "cartesia",
+      sessionId: inputs.sessionId,
+      text: inputs.text,
+      voiceId: inputs.tts.voiceId,
+      modelId: inputs.tts.modelId,
+      language: inputs.tts.language,
+      audioOmitted: true,
+    }),
+  }
+);
 
 /**
  * Transform stream: Audio (Uint8Array) → Voice Events (VoiceAgentEvent)
@@ -287,48 +728,21 @@ async function synthesizeWithOpenAI(text: string): Promise<VoiceAgentEvent.TTSCh
  * @returns Async generator yielding STT events (stt_chunk for partials, stt_output for final transcripts)
  */
 async function* sttStream(
-  audioStream: AsyncIterable<Uint8Array>
+  audioStream: AsyncIterable<Uint8Array>,
+  sessionId: string
 ): AsyncGenerator<VoiceAgentEvent> {
-  const stt = new AssemblyAISTT({ sampleRate: 16000 });
   const passthrough = writableIterator<VoiceAgentEvent>();
-
-  /**
-   * Promise that pumps audio chunks to AssemblyAI.
-   *
-   * This runs concurrently with the consumer, continuously reading audio
-   * chunks from the input stream and forwarding them to AssemblyAI.
-   * This allows transcription to begin before all audio has arrived.
-   */
-  const producer = iife(async () => {
-    try {
-      // Stream each audio chunk to AssemblyAI as it arrives
-      for await (const audioChunk of audioStream) {
-        await stt.sendAudio(audioChunk);
-      }
-    } finally {
-      // Signal to AssemblyAI that audio streaming is complete
-      await stt.close();
-    }
-  });
-
-  /**
-   * Promise that receives transcription events from AssemblyAI.
-   *
-   * This runs concurrently with the producer, listening for STT events
-   * and pushing them into the passthrough iterator for downstream stages.
-   */
-  const consumer = iife(async () => {
-    for await (const event of stt.receiveEvents()) {
-      passthrough.push(event);
-    }
-  });
+  const tracePromise = runAssemblyAISession({
+    audioStream,
+    emitEvent: (event) => passthrough.push(event),
+    sessionId,
+  }).finally(() => passthrough.cancel());
 
   try {
     // Yield events as they arrive from the consumer
     yield* passthrough;
   } finally {
-    // Wait for the producer and consumer to complete when cleaning up
-    await Promise.all([producer, consumer]);
+    await tracePromise;
   }
 }
 
@@ -345,7 +759,8 @@ async function* sttStream(
  * @returns Async generator yielding all upstream events plus agent_chunk, tool_call, and tool_result events
  */
 async function* agentStream(
-  eventStream: AsyncIterable<VoiceAgentEvent>
+  eventStream: AsyncIterable<VoiceAgentEvent>,
+  sessionId: string
 ): AsyncGenerator<VoiceAgentEvent> {
   // Generate a unique thread ID for this conversation session
   // This allows the agent to maintain conversation context across multiple turns
@@ -355,51 +770,19 @@ async function* agentStream(
   for await (const event of eventStream) {
     yield event;
     if (event.type === "stt_output") {
-      const stream = await agent.stream(
-        {
-          messages: [
-            new SystemMessage(buildInventorySystemMessage()),
-            new HumanMessage(event.transcript),
-          ],
-        },
-        {
-          configurable: { thread_id: threadId },
-          streamMode: "messages",
-        }
-      );
+      const turnEvents = writableIterator<VoiceAgentEvent>();
+      const tracePromise = runKitchenAgentTurn({
+        transcript: event.transcript,
+        emitEvent: (agentEvent) => turnEvents.push(agentEvent),
+        threadId,
+        sessionId,
+      }).finally(() => turnEvents.cancel());
 
-      for await (const [message] of stream) {
-        if (AIMessage.isInstance(message)) {
-          if (message.text) {
-            yield { type: "agent_chunk", text: message.text, ts: Date.now() };
-          }
-
-          for (const toolCall of message.tool_calls ?? []) {
-            yield {
-              type: "tool_call",
-              id: toolCall.id ?? uuidv4(),
-              name: toolCall.name,
-              args: toolCall.args,
-              ts: Date.now(),
-            };
-          }
-        }
-        if (ToolMessage.isInstance(message)) {
-          yield {
-            type: "tool_result",
-            toolCallId: message.tool_call_id ?? "",
-            name: message.name ?? "unknown",
-            result:
-              typeof message.content === "string"
-                ? message.content
-                : JSON.stringify(message.content),
-            ts: Date.now(),
-          };
-        }
+      try {
+        yield* turnEvents;
+      } finally {
+        await tracePromise;
       }
-
-      // Signal that the agent has finished responding for this turn
-      yield { type: "agent_end", ts: Date.now() };
     }
   }
 }
@@ -420,15 +803,26 @@ async function* agentStream(
  * @returns Async generator yielding all upstream events plus tts_chunk events for synthesized audio
  */
 async function* ttsStream(
-  eventStream: AsyncIterable<VoiceAgentEvent>
+  eventStream: AsyncIterable<VoiceAgentEvent>,
+  sessionId: string
 ): AsyncGenerator<VoiceAgentEvent> {
   const ttsProvider = (process.env.TTS_PROVIDER ?? "openai").toLowerCase();
-  const tts =
-    ttsProvider === "cartesia"
-      ? new CartesiaTTS({
-          voiceId: "162e0f37-8504-474c-bb33-c606c01890dc",
-        })
-      : null;
+  if (ttsProvider === "cartesia") {
+    const cartesiaEvents = writableIterator<VoiceAgentEvent>();
+    const tracePromise = runCartesiaTTSSession({
+      eventStream,
+      emitEvent: (event) => cartesiaEvents.push(event),
+      sessionId,
+    }).finally(() => cartesiaEvents.cancel());
+
+    try {
+      yield* cartesiaEvents;
+    } finally {
+      await tracePromise;
+    }
+    return;
+  }
+
   const passthrough = writableIterator<VoiceAgentEvent>();
 
   /**
@@ -445,6 +839,12 @@ async function* ttsStream(
       for await (const event of eventStream) {
         // Pass through all events to downstream consumers
         passthrough.push(event);
+        if (event.type === "tool_call") {
+          await runToolDisplaySpan(event);
+        }
+        if (event.type === "tool_result") {
+          await runToolResultDisplaySpan(event);
+        }
         // Send agent text chunks to Cartesia for synthesis
         if (event.type === "agent_chunk") {
           buffer.push(event.text);
@@ -452,20 +852,15 @@ async function* ttsStream(
         // Send all buffered text to Cartesia for synthesis
         if (event.type === "agent_end") {
           const text = buffer.join("");
-          if (tts) {
-            await tts.sendText(text);
-          } else {
-            const ttsChunk = await synthesizeWithOpenAI(text);
-            if (ttsChunk) {
-              passthrough.push(ttsChunk);
-            }
+          const ttsChunk = await synthesizeWithOpenAI(text);
+          if (ttsChunk) {
+            passthrough.push(ttsChunk);
           }
           buffer = [];
         }
       }
     } finally {
-      // Signal to Cartesia that text sending is complete
-      await tts?.close();
+      passthrough.cancel();
     }
   });
 
@@ -476,11 +871,7 @@ async function* ttsStream(
    * and pushing them into the passthrough iterator for downstream stages.
    */
   const consumer = iife(async () => {
-    if (!tts) return;
-
-    for await (const event of tts.receiveEvents()) {
-      passthrough.push(event);
-    }
+    return;
   });
 
   try {
@@ -491,6 +882,73 @@ async function* ttsStream(
     await Promise.all([producer, consumer]);
   }
 }
+
+const runKitchenVoiceSession = traceable(
+  async ({ inputStream, sendEvent, sessionId }: KitchenVoiceSessionTraceInput) => {
+    const startedAt = Date.now();
+    let eventCount = 0;
+    let finalTranscriptCount = 0;
+    let agentChunkCount = 0;
+    let toolCallCount = 0;
+    let ttsChunkCount = 0;
+    let lastTranscript = "";
+
+    const transcriptEventStream = sttStream(inputStream, sessionId);
+    const agentEventStream = agentStream(transcriptEventStream, sessionId);
+    const outputEventStream = ttsStream(agentEventStream, sessionId);
+
+    for await (const event of outputEventStream) {
+      eventCount += 1;
+      if (event.type === "stt_output") {
+        finalTranscriptCount += 1;
+        lastTranscript = event.transcript;
+      }
+      if (event.type === "agent_chunk") {
+        agentChunkCount += 1;
+      }
+      if (event.type === "tool_call") {
+        toolCallCount += 1;
+      }
+      if (event.type === "tts_chunk") {
+        ttsChunkCount += 1;
+      }
+      sendEvent(event);
+    }
+
+    return {
+      sessionId,
+      route: "/ws",
+      provider: "kitchen-display",
+      ttsProvider: (process.env.TTS_PROVIDER ?? "openai").toLowerCase(),
+      agentModel,
+      eventCount,
+      finalTranscriptCount,
+      agentChunkCount,
+      toolCallCount,
+      ttsChunkCount,
+      lastTranscript,
+      durationMs: Date.now() - startedAt,
+    };
+  },
+  {
+    name: "kitchen_voice_session",
+    run_type: "chain",
+    project_name: LANGSMITH_PROJECT,
+    tags: TRACE_TAGS,
+    metadata: {
+      route: "/ws",
+      agentModel,
+      project: LANGSMITH_PROJECT,
+    },
+    processInputs: (inputs) => ({
+      sessionId: inputs.sessionId,
+      route: "/ws",
+      agentModel,
+      ttsProvider: (process.env.TTS_PROVIDER ?? "openai").toLowerCase(),
+      audioOmitted: true,
+    }),
+  }
+);
 
 app.get("/api/orders", (c) =>
   c.json({ orders: kitchenOrders, ingredients: kitchenIngredients })
@@ -537,23 +995,17 @@ app.get(
   "/ws",
   upgradeWebSocket(async () => {
     let currentSocket: WSContext<WebSocket> | undefined;
+    const sessionId = uuidv4();
 
     // Create a writable stream for incoming WebSocket audio data
     const inputStream = writableIterator<Uint8Array>();
 
-    // Define the voice processing pipeline as a chain of async generators
-    // Audio -> STT events
-    const transcriptEventStream = sttStream(inputStream);
-    // STT events -> STT Events + Agent events
-    const agentEventStream = agentStream(transcriptEventStream);
-    // STT events + Agent events -> STT Events + Agent Events + TTS events
-    const outputEventStream = ttsStream(agentEventStream);
-
     const flushPromise = iife(async () => {
-      // Process all events from the pipeline, sending events back to the client
-      for await (const event of outputEventStream) {
-        currentSocket?.send(JSON.stringify(event));
-      }
+      await runKitchenVoiceSession({
+        inputStream,
+        sendEvent: (event) => currentSocket?.send(JSON.stringify(event)),
+        sessionId,
+      });
     });
 
     return {
